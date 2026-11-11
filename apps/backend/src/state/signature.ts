@@ -4,6 +4,7 @@ import { cleanText, textContent, walk } from "../graph/walk";
 
 export interface FieldState {
   label: string;
+  value?: string;
   invalid: boolean;
   disabled: boolean;
 }
@@ -82,6 +83,7 @@ export function signatureFromGraph(graph: UISemanticGraph): StateSignature {
       case "input":
         signature.fields.push({
           label,
+          value: node.value,
           invalid: node.state.invalid === true,
           disabled: node.state.disabled === true,
         });

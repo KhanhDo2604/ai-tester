@@ -1,5 +1,6 @@
 import { ContractCheck } from "./types";
 import { feedbackSignals, messageEvidence } from "./feedbackSignals";
+import { checkPersistence } from "./persistence";
 
 /**
  * Action Feedback — after a user submits a filled form, the app must
@@ -27,31 +28,33 @@ export const checkActionFeedback: ContractCheck = (obs) => {
     // policy, format), so a disabled button here says nothing definite.
     return {
       verdict: "AMBIGUOUS",
-      evidence: [
-        `"${obs.candidate.submit?.label}" stayed disabled after every field was filled with generated values`,
-      ],
+      evidence: [`"${obs.candidate.submit?.label}" stayed disabled after every field was filled with generated values`],
     };
   }
 
   const signals = feedbackSignals(obs.before, obs.after);
   const evidence = messageEvidence(signals, obs.nativeDialogs);
-  if (signals.routeChanged)
-    evidence.unshift(`navigated ${obs.before.route} → ${obs.after.route}`);
-  if (signals.headingsChanged && !signals.routeChanged)
-    evidence.push("page headings changed");
-  if (obs.nativeValidationBlocked)
-    evidence.push("browser constraint validation blocked the submission");
+  if (signals.routeChanged) evidence.unshift(`navigated ${obs.before.route} → ${obs.after.route}`);
+  if (signals.headingsChanged && !signals.routeChanged) evidence.push("page headings changed");
+  if (obs.nativeValidationBlocked) evidence.push("browser constraint validation blocked the submission");
 
   if (evidence.length) {
     return { verdict: "SATISFIED", evidence };
   }
 
+  const silence = [
+    "submitted with every field filled",
+    `route stayed ${obs.after.route}`,
+    "no message, no navigation, no field marked invalid, no dialog",
+  ];
+
+  // Silence alone can't tell a save without confirmation from a button that does nothing.
+  const persistence = checkPersistence(obs);
+  if (persistence.persisted === true) {
+    return { verdict: "VIOLATION", source: "heuristic", evidence: [...silence, ...persistence.evidence] };
+  }
   return {
     verdict: "VIOLATION",
-    evidence: [
-      "submitted with every field filled",
-      `route stayed ${obs.after.route}`,
-      "no message, no navigation, no field marked invalid, no dialog",
-    ],
+    evidence: persistence.persisted === false ? [...silence, ...persistence.evidence] : silence,
   };
 };

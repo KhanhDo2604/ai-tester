@@ -2,19 +2,13 @@ import { detectCandidates } from "../candidates/detectCandidates";
 import { SessionKind } from "../candidates/types";
 import { describeRequests } from "../contracts/noServerError";
 import { DEFAULT_EXCLUDE_LINK_PATTERN, ScanConfig } from "../config/scanConfig";
-import {
-  Driver,
-  ElementTarget,
-  errorText,
-  locationOf,
-  SessionStorage,
-  StatePath,
-} from "../driver/types";
+import { Driver, errorText, locationOf, SessionStorage, StatePath } from "../driver/types";
 import { fillForm, submitCandidate } from "../execution/executeCandidate";
 import { UISemanticGraph } from "../graph/types";
 import { walk } from "../graph/walk";
 import { signatureFromGraph } from "../state/signature";
 import { routePattern, stateKey } from "./stateKey";
+import { navigationControls, navigationId } from "./navigation";
 
 /** One node of the state-flow graph. */
 export interface DiscoveredState {
@@ -40,11 +34,6 @@ export interface ExploreResult {
   navigation: Set<string>;
 }
 
-/** Identity of a navigation control across screens, with numbers ignored. */
-export function navigationId(target: { role: string; label: string }): string {
-  return `${target.role}::${target.label.replace(/\d+/g, "#")}`;
-}
-
 export interface AuthResult {
   storage: SessionStorage;
   /** Where the app sent the user after logging in — the natural start of the authenticated crawl. */
@@ -59,54 +48,6 @@ export interface AuthOutcome {
 
 /** Longest chain of navigation clicks from an entry point. */
 const MAX_STEPS = 3;
-
-const PERSISTENT_REGION_ROLES = new Set(["navigation", "banner"]);
-const NAVIGATION_ROLES = new Set(["tab", "menuitem"]);
-
-/** Never clicked while exploring, whatever region they sit in. */
-const UNSAFE_LABEL = /delete|remove|clear|reset|discard|archive|deactivate/i;
-
-interface NavigationControl {
-  target: ElementTarget;
-  /** Sits in a navigation or banner landmark, so it is the same control on every screen. */
-  persistent: boolean;
-}
-
-/**
- * Controls treated as navigation: buttons in navigation and banner
- * landmarks, and tabs and menu items anywhere. Buttons inside forms are
- * submissions, not navigation. Everything else stays for Semantic Contract
- * Discovery to classify.
- */
-function navigationControls(
-  graph: UISemanticGraph,
-  exclude: RegExp,
-): NavigationControl[] {
-  const controls: NavigationControl[] = [];
-  walk(graph.root, (node, ancestors) => {
-    const label = node.label?.trim();
-    if (
-      !label ||
-      node.state.disabled ||
-      ancestors.some((a) => a.type === "form")
-    )
-      return;
-    const persistent = ancestors.some((a) =>
-      PERSISTENT_REGION_ROLES.has(a.role),
-    );
-    if (
-      !(node.type === "button" && persistent) &&
-      !NAVIGATION_ROLES.has(node.role)
-    )
-      return;
-    if (exclude.test(label) || UNSAFE_LABEL.test(label)) return;
-    controls.push({
-      target: { role: node.role, label, anyNumbers: /\d/.test(label) },
-      persistent,
-    });
-  });
-  return controls;
-}
 
 /**
  * Explore — stage A. Builds a state-flow graph instead of following links
@@ -167,9 +108,7 @@ export async function exploreStates(
           recorder.start();
           await s.click(path.steps[path.steps.length - 1]);
           await s.settle();
-          const writes = recorder
-            .stop()
-            .filter((r) => r.method !== "GET" && r.method !== "HEAD");
+          const writes = recorder.stop().filter((r) => r.method !== "GET" && r.method !== "HEAD");
           s.takeDialogs();
           if (writes.length) {
             result.failures.push({
@@ -179,9 +118,7 @@ export async function exploreStates(
             });
             continue;
           }
-          result.navigation.add(
-            navigationId(path.steps[path.steps.length - 1]),
-          );
+          result.navigation.add(navigationId(path.steps[path.steps.length - 1]));
         } else {
           await s.open(path.entry);
           await s.settle();
@@ -212,8 +149,7 @@ export async function exploreStates(
       if (path.steps.length > 0) {
         await s.reload();
         await s.settle();
-        if (stateKey(signatureFromGraph(await s.observe())) !== key)
-          result.inMemoryStates.add(key);
+        if (stateKey(signatureFromGraph(await s.observe())) !== key) result.inMemoryStates.add(key);
       }
 
       walk(graph.root, (node) => {
@@ -226,13 +162,8 @@ export async function exploreStates(
           return;
         }
         if (url.origin !== origin) return;
-        if (exclude.test(url.pathname) || exclude.test(node.label ?? ""))
-          return;
-        if (
-          queuedEntries.has(url.pathname) ||
-          visitedPatterns.has(routePattern(url.pathname))
-        )
-          return;
+        if (exclude.test(url.pathname) || exclude.test(node.label ?? "")) return;
+        if (queuedEntries.has(url.pathname) || visitedPatterns.has(routePattern(url.pathname))) return;
         queuedEntries.add(url.pathname);
         frontier.push({ entry: url.pathname, steps: [] });
       });
@@ -241,9 +172,7 @@ export async function exploreStates(
       for (const control of navigationControls(graph, exclude)) {
         const { role, label } = control.target;
         // A persistent control leads to the same place from every screen, so it is tried once.
-        const id = control.persistent
-          ? `persistent::${navigationId(control.target)}`
-          : `${key}::${role}::${label}`;
+        const id = control.persistent ? `persistent::${navigationId(control.target)}` : `${key}::${role}::${label}`;
         if (triedControls.has(id)) continue;
         triedControls.add(id);
         frontier.push({
@@ -272,20 +201,13 @@ export async function authenticate(
   config: ScanConfig,
   anonymousStates: DiscoveredState[],
 ): Promise<AuthOutcome> {
-  if (!config.credentials)
-    return { failures: ["no test credentials configured"] };
+  if (!config.credentials) return { failures: ["no test credentials configured"] };
 
   const failures: string[] = [];
 
   for (const state of anonymousStates) {
-    const { candidates } = detectCandidates(
-      state.graph,
-      "anonymous",
-      state.path,
-    );
-    const login = candidates.find(
-      (c) => c.isCredentialForm && c.strategy === "validSubmit",
-    );
+    const { candidates } = detectCandidates(state.graph, "anonymous", state.path);
+    const login = candidates.find((c) => c.isCredentialForm && c.strategy === "validSubmit");
     if (!login) continue;
 
     const s = await driver.newSession();
@@ -303,9 +225,7 @@ export async function authenticate(
           failures,
         };
       }
-      failures.push(
-        `${login.route}: still on ${landedOn} after submitting — credentials rejected?`,
-      );
+      failures.push(`${login.route}: still on ${landedOn} after submitting — credentials rejected?`);
     } catch (err) {
       failures.push(`${login.route}: ${errorText(err)}`);
     } finally {
@@ -314,8 +234,6 @@ export async function authenticate(
   }
 
   if (failures.length === 0)
-    failures.push(
-      "no credential form (one password field plus one other text field) was found",
-    );
+    failures.push("no credential form (one password field plus one other text field) was found");
   return { failures };
 }

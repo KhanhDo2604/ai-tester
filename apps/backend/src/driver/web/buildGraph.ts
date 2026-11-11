@@ -186,14 +186,17 @@ export async function buildUISemanticGraph(
           .map(build),
       );
 
+      const type = domInfo?.tag === "form" ? "form" : normalizeType(node.role);
+
       return {
         id: node.nodeId,
         // Chromium versions disagree on the role of a <form> without an
         // accessible name ("form" in some, "generic" in others), so the
         // DOM tag decides — a form must never be collapsed as a wrapper.
-        type: domInfo?.tag === "form" ? "form" : normalizeType(node.role),
+        type,
         role: node.role ?? "unknown",
         label: node.name?.trim(),
+        value: type === "input" ? node.value : undefined,
         state: {
           required: toBool(node.properties.required),
           invalid: toBool(node.properties.invalid),

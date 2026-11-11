@@ -1,5 +1,6 @@
 import { ContractCheck } from "./types";
 import { feedbackSignals, messageEvidence } from "./feedbackSignals";
+import { clearedFields } from "./persistence";
 
 /**
  * Form Validation Feedback — submitting a form with every field empty must
@@ -27,9 +28,7 @@ export const checkFormValidationFeedback: ContractCheck = (obs) => {
   if (obs.submitDisabled) {
     return {
       verdict: "SATISFIED",
-      evidence: [
-        `submission prevented: "${obs.candidate.submit?.label}" is disabled while the fields are empty`,
-      ],
+      evidence: [`submission prevented: "${obs.candidate.submit?.label}" is disabled while the fields are empty`],
     };
   }
   if (obs.nativeValidationBlocked) {
@@ -48,15 +47,22 @@ export const checkFormValidationFeedback: ContractCheck = (obs) => {
     // can't tell which, so this is exactly the case for LLM judgment.
     return {
       verdict: "AMBIGUOUS",
-      evidence: [
-        `empty submission was accepted: route changed ${obs.before.route} → ${obs.after.route}`,
-        ...messages,
-      ],
+      evidence: [`empty submission was accepted: route changed ${obs.before.route} → ${obs.after.route}`, ...messages],
     };
   }
 
   if (messages.length) {
     return { verdict: "SATISFIED", evidence: messages };
+  }
+
+  const cleared = clearedFields(obs);
+  if (cleared.length) {
+    return {
+      verdict: "AMBIGUOUS",
+      evidence: [
+        `empty submission was accepted silently: ${cleared.map((l) => `"${l}"`).join(", ")} kept the empty value after coming back`,
+      ],
+    };
   }
 
   return {
