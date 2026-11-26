@@ -8,26 +8,12 @@ import { classifyControl } from "../discovery/classifyControl";
 import { ClassifiedAction } from "../discovery/types";
 import { ActionObservation, executeAction } from "../discovery/executeAction";
 import { cleanUpOwnRecords, CleanupResult } from "../entity/cleanup";
-import {
-  accountFromSignUp,
-  OwnAccount,
-  registerOwnAccount,
-  removeOwnAccount,
-} from "../entity/ownAccount";
+import { accountFromSignUp, OwnAccount, registerOwnAccount, removeOwnAccount } from "../entity/ownAccount";
 import { createDriver } from "../driver/createDriver";
 import { locationOf } from "../driver/types";
-import {
-  ExecutionContext,
-  executeCandidate,
-  Observation,
-} from "../execution/executeCandidate";
-import {
-  authenticate,
-  DiscoveredState,
-  ExploreResult,
-  exploreStates,
-  navigationId,
-} from "../explore/exploreStates";
+import { ExecutionContext, executeCandidate, Observation } from "../execution/executeCandidate";
+import { authenticate, DiscoveredState, ExploreResult, exploreStates } from "../explore/exploreStates";
+import { navigationId } from "../explore/navigation";
 import { routePattern } from "../explore/stateKey";
 import { assignLevel } from "../findings/evidenceLadder";
 import { groupFindings } from "../findings/group";
@@ -124,11 +110,7 @@ export async function runScan(
       : config;
 
     const execCtx: ExecutionContext = { ...baseCtx, config: scanConfig };
-    const authOutcome = await authenticate(
-      driver,
-      scanConfig,
-      anonymous.states,
-    );
+    const authOutcome = await authenticate(driver, scanConfig, anonymous.states);
     const auth = authOutcome.result;
     if (!auth && scanConfig.credentials) {
       notChecked.push({
@@ -138,13 +120,7 @@ export async function runScan(
     }
     const entries = auth ? [auth.landedOn, config.startPath ?? "/"] : [];
     let authenticated = auth
-      ? await exploreStates(
-          driver,
-          scanConfig,
-          "authenticated",
-          auth.storage,
-          entries,
-        )
+      ? await exploreStates(driver, scanConfig, "authenticated", auth.storage, entries)
       : undefined;
     if (authenticated) noteFailures(authenticated);
     let states = [...anonymous.states, ...(authenticated?.states ?? [])];
@@ -158,8 +134,7 @@ export async function runScan(
 
     const runCandidates = async (list: Candidate[]) => {
       for (const candidate of list) {
-        const storage =
-          candidate.session === "authenticated" ? auth?.storage : undefined;
+        const storage = candidate.session === "authenticated" ? auth?.storage : undefined;
         const observation = await executeCandidate(ctx, candidate, storage);
         formObservations.push(observation);
         for (const result of checkContracts(observation))
@@ -173,13 +148,7 @@ export async function runScan(
     if (ownAccount && auth) {
       log("Exploring again with the records the tests created");
       const known = new Set(states.map(stateIdentity));
-      authenticated = await exploreStates(
-        driver,
-        scanConfig,
-        "authenticated",
-        auth.storage,
-        entries,
-      );
+      authenticated = await exploreStates(driver, scanConfig, "authenticated", auth.storage, entries);
       authenticated.inMemoryStates.forEach((k) => inMemoryStates.add(k));
       authenticated.navigation.forEach((n) => navigation.add(n));
       states = [...anonymous.states, ...authenticated.states];
@@ -187,9 +156,7 @@ export async function runScan(
         authenticated.states.filter((s) => !known.has(stateIdentity(s))),
         navigation,
       );
-      const fresh = added.candidates.filter(
-        (c) => !candidates.some((known) => known.id === c.id),
-      );
+      const fresh = added.candidates.filter((c) => !candidates.some((known) => known.id === c.id));
       candidates.push(...fresh);
       deferred.push(...added.deferred);
       log(`Running ${fresh.length} more form interactions`);
@@ -201,8 +168,7 @@ export async function runScan(
     for (const target of targets) {
       const action = await classifyControl(llm, target);
       classified.push(action);
-      const storage =
-        target.control.session === "authenticated" ? auth?.storage : undefined;
+      const storage = target.control.session === "authenticated" ? auth?.storage : undefined;
       const observation = await executeAction(ctx, action, candidates, storage);
       actionObservations.push(observation);
       for (const result of checkActionContracts(observation))
@@ -241,54 +207,30 @@ export async function runScan(
       const rerun = await reproduce(ctx, finding);
       finding.reproduced = rerun.reproduced;
       finding.evidence.push(rerun.note);
-      if (rerun.actionObservation)
-        actionObservations.push(rerun.actionObservation);
+      if (rerun.actionObservation) actionObservations.push(rerun.actionObservation);
       if (rerun.formObservation) formObservations.push(rerun.formObservation);
       assignLevel(finding);
     }
 
     log("Running UX heuristics");
     const scaling = await checkListScaling(ctx, states);
-    scaling.notes.forEach((reason) =>
-      notChecked.push({ subject: "list scaling", reason }),
-    );
+    scaling.notes.forEach((reason) => notChecked.push({ subject: "list scaling", reason }));
     const accessibility = await auditAccessibility(ctx, states);
-    accessibility.notes.forEach((reason) =>
-      notChecked.push({ subject: "accessibility", reason }),
-    );
-    const heuristicFindings = [
-      ...accessibility.findings,
-      ...checkStatusMessages(checked),
-      ...scaling.findings,
-    ];
+    accessibility.notes.forEach((reason) => notChecked.push({ subject: "accessibility", reason }));
+    const heuristicFindings = [...accessibility.findings, ...checkStatusMessages(checked), ...scaling.findings];
     heuristicFindings.forEach(assignLevel);
     findings.push(...heuristicFindings);
 
     log("Cleaning up own records");
-    const cleanup = await cleanUpOwnRecords(
-      ctx,
-      actionObservations,
-      auth?.storage,
-      scaling.created,
-    );
+    const cleanup = await cleanUpOwnRecords(ctx, actionObservations, auth?.storage, scaling.created);
     // The scan's own account plus every account its sign-up tests created.
     const accounts = new Map<string, OwnAccount>();
-    for (const account of [
-      ownAccount,
-      ...formObservations.map((o) => accountFromSignUp(o, scanConfig)),
-    ]) {
-      if (account && !accounts.has(account.username))
-        accounts.set(account.username, account);
+    for (const account of [ownAccount, ...formObservations.map((o) => accountFromSignUp(o, scanConfig))]) {
+      if (account && !accounts.has(account.username)) accounts.set(account.username, account);
     }
-    if (accounts.size)
-      log(`Deleting ${accounts.size} account(s) the tester created`);
+    if (accounts.size) log(`Deleting ${accounts.size} account(s) the tester created`);
     for (const account of accounts.values()) {
-      const deletion = await removeOwnAccount(
-        ctx,
-        account,
-        classified,
-        anonymous.states,
-      );
+      const deletion = await removeOwnAccount(ctx, account, classified, anonymous.states);
       cleanup.push({
         instance: {
           path: `account ${account.username}`,
@@ -300,8 +242,7 @@ export async function runScan(
       });
     }
 
-    const byLevel = (a: Finding, b: Finding) =>
-      b.level - a.level || a.title.localeCompare(b.title);
+    const byLevel = (a: Finding, b: Finding) => b.level - a.level || a.title.localeCompare(b.title);
     const stats = llm?.stats();
     return {
       baseUrl: config.baseUrl,
@@ -346,9 +287,7 @@ function collect(
       seen.add(c.id);
       candidates.push(c);
     }
-    deferred.push(
-      ...detected.deferred.filter((d) => !navigation.has(navigationId(d))),
-    );
+    deferred.push(...detected.deferred.filter((d) => !navigation.has(navigationId(d))));
   }
   return { candidates, deferred };
 }

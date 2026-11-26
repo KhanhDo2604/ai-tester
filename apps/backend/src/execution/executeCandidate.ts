@@ -3,6 +3,7 @@ import { DEFAULT_EXCLUDE_LINK_PATTERN, ScanConfig } from "../config/scanConfig";
 import { Driver, errorText, RequestRecord, Session, SessionStorage } from "../driver/types";
 import { exitControl } from "../explore/navigation";
 import { stateKey } from "../explore/stateKey";
+import { measureNoise } from "../state/noise";
 import { captureSignature, StateSignature } from "../state/signature";
 import { formatKind, malformedValue, newRunId, valueForField } from "./fillValues";
 
@@ -13,6 +14,8 @@ export interface Observation {
   candidate: Candidate;
   /** Signature before any field was touched. */
   before?: StateSignature;
+  /** changeKey()s that differ with no action at all (null action), measured on the `before` screen. */
+  noise?: Set<string>;
   /** Signature after submitting (or after filling, when submit stayed disabled). */
   after?: StateSignature;
   /** Signature after reloading the state `after` was taken in (validSubmit only). */
@@ -83,6 +86,7 @@ export async function executeCandidate(
     if (observation.before.route !== candidate.route) {
       throw new Error(`Could not reach ${candidate.route}; landed on ${observation.before.route}`);
     }
+    observation.noise = await measureNoise(session, observation.before);
 
     recorder.start();
     observation.runId = await fillForm(session, candidate, ctx.config);
