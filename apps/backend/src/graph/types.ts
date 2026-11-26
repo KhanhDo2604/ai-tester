@@ -35,6 +35,8 @@ export interface UISemanticGraphNode {
   /** The accessible name / visible label for this node. */
   label?: string;
 
+  value?: string;
+
   /** Behavioural/validation state read from the accessibility tree. */
   state: {
     required?: boolean;
@@ -47,6 +49,7 @@ export interface UISemanticGraphNode {
   /** Extra attributes the accessibility tree doesn't expose, read from the DOM subset. */
   domExtra?: {
     tag?: string;
+    /** Absolute URL. */
     href?: string;
     inputType?: string;
     hidden?: boolean;

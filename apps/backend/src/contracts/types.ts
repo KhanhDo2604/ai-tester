@@ -7,8 +7,7 @@ import { Observation } from "../execution/executeCandidate";
  * Judgment; NOT_APPLICABLE means the observation can't say anything about
  * this contract (e.g. the action never ran).
  */
-export type Verdict =
-  "SATISFIED" | "VIOLATION" | "AMBIGUOUS" | "NOT_APPLICABLE";
+export type Verdict = "SATISFIED" | "VIOLATION" | "AMBIGUOUS" | "NOT_APPLICABLE";
 
 export interface ContractResult {
   contract: ContractName;
@@ -24,9 +23,7 @@ export interface ContractResult {
    * ranks it lower, and the report presents it as a potential issue or
    * improvement rather than a confirmed bug. Absent means "predefined".
    */
-  source?: "predefined" | "discovered";
+  source?: "predefined" | "discovered" | "heuristic";
 }
 
-export type ContractCheck = (
-  observation: Observation,
-) => Omit<ContractResult, "contract" | "candidateId" | "route">;
+export type ContractCheck = (observation: Observation) => Omit<ContractResult, "contract" | "candidateId" | "route">;

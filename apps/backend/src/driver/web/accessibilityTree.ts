@@ -4,6 +4,7 @@ export interface RawAXNode {
   nodeId: string;
   role?: string;
   name?: string;
+  value?: string;
   childIds?: string[];
   backendDOMNodeId?: number;
   properties: Record<string, unknown>;
@@ -34,6 +35,8 @@ export async function extractAccessibilityTree(
     nodeId: node.nodeId,
     role: node.role?.value,
     name: node.name?.value,
+    value:
+      node.value?.value === undefined ? undefined : String(node.value.value),
     childIds: node.childIds,
     backendDOMNodeId: node.backendDOMNodeId,
     properties: Object.fromEntries(

@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./apps/backend/.ai-tester-cache/**)",
+      "Read(./apps/backend/.ai-tester-data/**)",
+      "Read(./**/out.json)",
+      "Read(./**/node_modules/**)"
+    ]
+  }
+}

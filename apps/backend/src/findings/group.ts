@@ -1,18 +1,8 @@
 import { ContractName } from "../candidates/types";
-import {
-  CheckedResult,
-  Finding,
-  subjectName,
-  subjectRoute,
-  toPattern,
-} from "./types";
+import { CheckedResult, Finding, subjectName, subjectRoute, toPattern } from "./types";
 
 /** Contracts whose violation is a symptom ("nothing visible happened") rather than a cause. */
-const NO_FEEDBACK: ContractName[] = [
-  "FormValidationFeedback",
-  "ActionFeedback",
-  "ActionEffect",
-];
+const NO_FEEDBACK: ContractName[] = ["FormValidationFeedback", "ActionFeedback", "ActionEffect"];
 
 const SERVER_FAILURE = /server failed: (\S+) (\S+) → (\S+)/;
 
@@ -37,20 +27,17 @@ export function groupFindings(checked: CheckedResult[]): Finding[] {
   }
 
   const groups = new Map<string, CheckedResult[]>();
-  const add = (key: string, c: CheckedResult) =>
-    groups.set(key, [...(groups.get(key) ?? []), c]);
+  const add = (key: string, c: CheckedResult) => groups.set(key, [...(groups.get(key) ?? []), c]);
 
   for (const results of bySubject.values()) {
-    const serverKeys = results.flatMap((c) =>
-      c.result.contract === "NoServerError" ? (serverKey(c) ?? []) : [],
-    );
+    const serverKeys = results.flatMap((c) => (c.result.contract === "NoServerError" ? (serverKey(c) ?? []) : []));
     for (const c of results) {
       const { contract } = c.result;
       const where = `${subjectRoute(c.subject)}::${subjectName(c.subject)}`;
-      if (contract === "NoServerError")
-        add(serverKey(c) ?? `NoServerError::${where}`, c);
-      else if (NO_FEEDBACK.includes(contract) && serverKeys.length)
-        add(serverKeys[0], c);
+
+      if (contract === "NoServerError") add(serverKey(c) ?? `NoServerError::${where}`, c);
+      else if (c.result.source === "heuristic") add(`silent-save::${where}`, c);
+      else if (NO_FEEDBACK.includes(contract) && serverKeys.length) add(serverKeys[0], c);
       else if (NO_FEEDBACK.includes(contract)) add(`no-feedback::${where}`, c);
       else add(`${contract}::${where}`, c);
     }
@@ -70,9 +57,7 @@ function serverKey(c: CheckedResult): string | undefined {
 /** The representative result (used for steps and the rerun): a valid submit reads most naturally. */
 const STRATEGY_ORDER = ["validSubmit", "invalidFormat", "emptySubmit"];
 const rank = (c: CheckedResult) =>
-  c.subject.kind === "form"
-    ? STRATEGY_ORDER.indexOf(c.subject.candidate.strategy)
-    : 0;
+  c.subject.kind === "form" ? STRATEGY_ORDER.indexOf(c.subject.candidate.strategy) : 0;
 
 function toFinding(key: string, unordered: CheckedResult[]): Finding {
   const results = [...unordered].sort((a, b) => rank(a) - rank(b));
@@ -80,18 +65,17 @@ function toFinding(key: string, unordered: CheckedResult[]): Finding {
   const contracts = [...new Set(results.map((r) => r.result.contract))];
   const source = results.some((r) => r.result.source === "discovered")
     ? "discovered"
-    : results.every((r) => r.judgment)
-      ? "judged"
-      : "predefined";
+    : results.some((r) => r.result.source === "heuristic")
+      ? "heuristic"
+      : results.every((r) => r.judgment)
+        ? "judged"
+        : "predefined";
 
   const evidence: string[] = [];
   for (const r of results) {
-    for (const line of r.result.evidence)
-      if (!evidence.includes(line)) evidence.push(line);
+    for (const line of r.result.evidence) if (!evidence.includes(line)) evidence.push(line);
     if (r.judgment)
-      evidence.push(
-        `judged by the model (confidence ${r.judgment.confidence.toFixed(2)}): ${r.judgment.reason}`,
-      );
+      evidence.push(`judged by the model (confidence ${r.judgment.confidence.toFixed(2)}): ${r.judgment.reason}`);
   }
 
   const judged = results.filter((r) => r.judgment);
@@ -106,19 +90,16 @@ function toFinding(key: string, unordered: CheckedResult[]): Finding {
     source,
     evidence,
     results,
-    aiConfidence: judged.length
-      ? Math.max(...judged.map((r) => r.judgment!.confidence))
-      : undefined,
+    aiConfidence: judged.length ? Math.max(...judged.map((r) => r.judgment!.confidence)) : undefined,
   };
 }
 
 function titleFor(key: string, c: CheckedResult): string {
   const name = subjectName(c.subject);
   const route = subjectRoute(c.subject);
-  if (key.startsWith("server::"))
-    return `Server error on ${key.slice("server::".length)}`;
-  if (key.startsWith("no-feedback::"))
-    return `"${name}" on ${route} gives no visible response`;
+  if (key.startsWith("silent-save::")) return `"${name}" on ${route} saves without telling the user`;
+  if (key.startsWith("server::")) return `Server error on ${key.slice("server::".length)}`;
+  if (key.startsWith("no-feedback::")) return `"${name}" on ${route} gives no visible response`;
   switch (c.result.contract) {
     case "StateConsistency":
       return `After "${name}" on ${route}, the page shows outdated state until reloaded`;

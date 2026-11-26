@@ -64,6 +64,8 @@ export interface Session {
   open(entry: string): Promise<void>;
   /** Reaches a state from scratch by replaying its path. */
   restore(path: StatePath): Promise<void>;
+
+  revisit(path: StatePath, leaveVia?: ElementTarget): Promise<void>;
   /** Reloads the current state the way a user would (page reload, app restart). */
   reload(): Promise<void>;
   /** Address of the current state (the pathname on the web). */
@@ -106,9 +108,7 @@ export interface Driver {
 }
 
 export function locationOf(path: StatePath): string {
-  return path.steps.length
-    ? [path.entry, ...path.steps.map((s) => s.label)].join(" › ")
-    : path.entry;
+  return path.steps.length ? [path.entry, ...path.steps.map((s) => s.label)].join(" › ") : path.entry;
 }
 
 export function errorText(err: unknown): string {

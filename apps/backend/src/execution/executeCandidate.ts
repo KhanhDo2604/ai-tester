@@ -1,65 +1,47 @@
-import { Browser, BrowserContext, Page, Request } from "playwright";
 import { Candidate, FieldTarget } from "../candidates/types";
-import { ScanConfig } from "../config/scanConfig";
+import { DEFAULT_EXCLUDE_LINK_PATTERN, ScanConfig } from "../config/scanConfig";
+import { Driver, errorText, RequestRecord, Session, SessionStorage } from "../driver/types";
+import { exitControl } from "../explore/navigation";
+import { stateKey } from "../explore/stateKey";
+import { measureNoise } from "../state/noise";
 import { captureSignature, StateSignature } from "../state/signature";
-import {
-  formatKind,
-  malformedValue,
-  newRunId,
-  valueForField,
-} from "./fillValues";
-import { trackNetwork } from "./network";
+import { formatKind, malformedValue, newRunId, valueForField } from "./fillValues";
 
-type AriaRole = Parameters<Page["getByRole"]>[0];
-export type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
-
-/** Element actions (fill, click) fail fast; a missing element shouldn't stall a scan. */
-export const ACTION_TIMEOUT_MS = 5000;
-
-/**
- * Navigation gets much longer: a remote app on a cold-starting host can
- * take well over 10 seconds to answer its first request.
- */
-export const NAVIGATION_TIMEOUT_MS = 30000;
-
-/**
- * One fetch/XHR request made while the interaction ran. `status` is the
- * HTTP status; `failure` is set instead when no response arrived at all
- * (connection refused, reset, DNS failure).
- */
-export interface RequestRecord {
-  method: string;
-  /** Path and query only — the origin is the same for every request worth reporting. */
-  url: string;
-  status?: number;
-  failure?: string;
-  /**
-   * Milliseconds from sending the request to receiving the response
-   * headers (or the failure). That span is the server's processing time
-   * plus network latency, which on a local app is essentially the server's
-   * own time — the number a slow endpoint shows up in.
-   */
-  durationMs?: number;
-}
+export type { RequestRecord } from "../driver/types";
 
 /** Everything observed while executing one candidate — the input to Contract Check. */
 export interface Observation {
   candidate: Candidate;
   /** Signature before any field was touched. */
   before?: StateSignature;
+  /** changeKey()s that differ with no action at all (null action), measured on the `before` screen. */
+  noise?: Set<string>;
   /** Signature after submitting (or after filling, when submit stayed disabled). */
   after?: StateSignature;
-  /** Signature after reloading the page that `after` was taken on (validSubmit only). */
+  /** Signature after reloading the state `after` was taken in (validSubmit only). */
   afterReload?: StateSignature;
+
+  // Signature after reloading the state `after` was taken in (validSubmit only).
+  afterRevisit?: StateSignature;
+  /** Whether the revisit left the screen before returning, so the app had to rebuild it. */
+  revisitLeftScreen?: boolean;
+
+  submittedValues?: { label: string; value: string }[];
+
+  /**
+   * The state the action led to is known not to survive a reload (the app
+   * keeps it in memory only), so a reload comparison says nothing about it.
+   */
+  afterInMemoryOnly?: boolean;
   /** Whether the interaction was actually committed (clicked or Enter pressed). */
   submitted: boolean;
   /** Submit control was disabled at the moment of submitting. */
   submitDisabled: boolean;
-  /** The browser's built-in constraint validation (required, type=email, ...) blocked submission. */
+  /** The platform's built-in input validation blocked submission. */
   nativeValidationBlocked: boolean;
   /** Messages of native alert / confirm dialogs that appeared. */
   nativeDialogs: string[];
-  /** Data requests (fetch/XHR) the interaction triggered, with their outcome. */
+  /** Data requests the interaction triggered, with their outcome. */
   requests: RequestRecord[];
   /** Run id the generated values were built from, so they can be derived again (e.g. a sign-up's login). */
   runId?: string;
@@ -67,44 +49,23 @@ export interface Observation {
   error?: string;
 }
 
-/** Creates a page with the timeouts and network tracking every scan step uses. */
-export async function openPage(
-  browser: Browser,
-  config: ScanConfig,
-  storageState?: StorageState,
-) {
-  const context = await browser.newContext({
-    baseURL: config.baseUrl,
-    storageState,
-  });
-  const page = await context.newPage();
-  page.setDefaultTimeout(ACTION_TIMEOUT_MS);
-  page.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS);
-  const network = trackNetwork(page);
-  return { context, page, network };
+export interface ExecutionContext {
+  driver: Driver;
+  config: ScanConfig;
+  /** Keys of states that a reload does not return to (from exploration). */
+  inMemoryStates?: Set<string>;
+  navigation?: Set<string>;
 }
 
 /**
- * Navigates without waiting for the "load" event. "load" waits for every
- * image, font and third-party script, so one slow external resource can
- * time out a page that is fully usable. DOMContentLoaded plus the network
- * tracker's settle (which has its own upper bound) is enough.
- */
-export async function navigate(page: Page, path: string) {
-  return page.goto(path, { waitUntil: "domcontentloaded" });
-}
-
-/**
- * Deterministic Execution — README pipeline stage D. Runs one candidate in
- * a fresh browser context, so every execution starts from the same state
- * and one candidate can never leak state (a login, a half-filled form)
- * into the next.
+ * Deterministic Execution — stage D. Runs one candidate in a fresh session,
+ * so every execution starts from the same state and one candidate can never
+ * leak state (a login, a half-filled form) into the next.
  */
 export async function executeCandidate(
-  browser: Browser,
-  config: ScanConfig,
+  ctx: ExecutionContext,
   candidate: Candidate,
-  storageState?: StorageState,
+  storage?: SessionStorage,
 ): Promise<Observation> {
   const observation: Observation = {
     candidate,
@@ -115,146 +76,65 @@ export async function executeCandidate(
     requests: [],
   };
 
-  const { context, page, network } = await openPage(
-    browser,
-    config,
-    storageState,
-  );
-  page.on("dialog", async (dialog) => {
-    observation.nativeDialogs.push(dialog.message());
-    await dialog.accept().catch(() => {});
-  });
-
-  // Requests are recorded only while the interaction runs (fill → submit →
-  // settle), not during the initial page load or the later reload, so every
-  // recorded request can be attributed to this candidate's action.
-  const recorder = recordDataRequests(page);
+  const session = await ctx.driver.newSession(storage);
+  // Only requests made while the interaction runs are recorded, so each one belongs to this candidate.
+  const recorder = session.recordRequests();
 
   try {
-    await navigate(page, candidate.route);
-    observation.before = await captureSignature(page, network);
+    await session.restore(candidate.path);
+    observation.before = await captureSignature(session);
     if (observation.before.route !== candidate.route) {
-      throw new Error(
-        `Could not reach ${candidate.route}; landed on ${observation.before.route}`,
-      );
+      throw new Error(`Could not reach ${candidate.route}; landed on ${observation.before.route}`);
     }
+    observation.noise = await measureNoise(session, observation.before);
 
     recorder.start();
-    observation.runId = await fillForm(page, candidate, config);
-    Object.assign(observation, await submitCandidate(page, candidate));
-    observation.after = await captureSignature(page, network);
+    observation.runId = await fillForm(session, candidate, ctx.config);
+    if (candidate.strategy === "validSubmit")
+      observation.submittedValues = typedValues(candidate, ctx.config, observation.runId);
+
+    Object.assign(observation, await submitCandidate(session, candidate));
+    observation.after = await captureSignature(session);
     observation.requests = recorder.stop();
 
-    // State Consistency needs to know what the same page looks like when
-    // loaded fresh, so the post-action UI can be compared against it.
+    // Revisit before reloading: a reload wipes whatever the app keeps only in memory.
+    const checksSaving = candidate.strategy === "validSubmit" || candidate.strategy === "emptySubmit";
+    if (checksSaving && observation.submitted) {
+      observation.afterInMemoryOnly = ctx.inMemoryStates?.has(stateKey(observation.after)) ?? false;
+      if (candidate.path.steps.length > 0) {
+        const exclude = ctx.config.excludeLinkPattern ?? DEFAULT_EXCLUDE_LINK_PATTERN;
+        const leaveVia = exitControl(await session.observe(), candidate.path, ctx.navigation ?? new Set(), exclude);
+        observation.revisitLeftScreen = leaveVia !== undefined;
+        await session.revisit(candidate.path, leaveVia);
+        observation.afterRevisit = await captureSignature(session);
+      }
+    }
     if (candidate.strategy === "validSubmit" && observation.submitted) {
-      await page.reload({ waitUntil: "domcontentloaded" });
-      observation.afterReload = await captureSignature(page, network);
+      await session.reload();
+      observation.afterReload = await captureSignature(session);
     }
   } catch (err) {
-    observation.error =
-      err instanceof Error ? err.message.split("\n")[0] : String(err);
+    observation.error = errorText(err);
   } finally {
-    if (observation.requests.length === 0)
-      observation.requests = recorder.stop();
-    await context.close();
+    if (observation.requests.length === 0) observation.requests = recorder.stop();
+    observation.nativeDialogs = session.takeDialogs();
+    await session.close();
   }
 
   return observation;
 }
 
-export interface RequestRecorder {
-  start(): void;
-  /** Stops recording and returns everything recorded since start(). */
-  stop(): RequestRecord[];
+function typedValues(candidate: Candidate, config: ScanConfig, runId: string): { label: string; value: string }[] {
+  return candidate.fields
+    .filter((f) => f.role !== "checkbox" && f.tag !== "select" && f.inputType !== "password")
+    .map((f) => ({ label: f.label, value: valueFor(f, candidate, config, runId) }));
 }
 
-/**
- * Records data requests (fetch/XHR) between start() and stop(), so each
- * recorded request can be attributed to one specific interaction.
- */
-export function recordDataRequests(page: Page): RequestRecorder {
-  let recording = false;
-  let records: RequestRecord[] = [];
-  const startedAt = new Map<Request, number>();
-
-  page.on("request", (request) => {
-    if (recording && DATA_REQUEST_TYPES.has(request.resourceType()))
-      startedAt.set(request, Date.now());
-  });
-  const elapsed = (request: Request): number | undefined => {
-    const start = startedAt.get(request);
-    startedAt.delete(request);
-    return start === undefined ? undefined : Date.now() - start;
-  };
-
-  page.on("response", (response) => {
-    const request = response.request();
-    if (!recording || !DATA_REQUEST_TYPES.has(request.resourceType())) return;
-    records.push({
-      method: request.method(),
-      url: pathOf(request.url()),
-      status: response.status(),
-      durationMs: elapsed(request),
-    });
-  });
-  page.on("requestfailed", (request) => {
-    if (!recording || !DATA_REQUEST_TYPES.has(request.resourceType())) return;
-    const failure = request.failure()?.errorText ?? "unknown error";
-    const durationMs = elapsed(request);
-    // ERR_ABORTED means the browser cancelled the request itself, almost
-    // always because the page navigated away — not a server problem.
-    if (failure.includes("ERR_ABORTED")) return;
-    records.push({
-      method: request.method(),
-      url: pathOf(request.url()),
-      failure,
-      durationMs,
-    });
-  });
-
-  return {
-    start() {
-      records = [];
-      startedAt.clear();
-      recording = true;
-    },
-    stop() {
-      recording = false;
-      return records;
-    },
-  };
-}
-
-export function valueFor(
-  field: FieldTarget,
-  candidate: Candidate,
-  config: ScanConfig,
-  runId: string,
-): string {
+export function valueFor(field: FieldTarget, candidate: Candidate, config: ScanConfig, runId: string): string {
   if (candidate.strategy === "emptySubmit") return "";
   const kind = formatKind(field);
-  if (candidate.strategy === "invalidFormat" && kind)
-    return malformedValue(kind, runId);
+  if (candidate.strategy === "invalidFormat" && kind) return malformedValue(kind, runId);
   return valueForField(field, candidate.isCredentialForm, config, runId);
-}
-
-/** Requests that carry application data, as opposed to page assets. */
-const DATA_REQUEST_TYPES = new Set(["fetch", "xhr"]);
-
-function pathOf(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return parsed.pathname + parsed.search;
-  } catch {
-    return url;
-  }
-}
-
-function locateField(page: Page, field: FieldTarget) {
-  return page
-    .getByRole(field.role as AriaRole, { name: field.label, exact: true })
-    .first();
 }
 
 /**
@@ -263,14 +143,11 @@ function locateField(page: Page, field: FieldTarget) {
  * A disabled submit control is recorded, not clicked.
  */
 export async function submitCandidate(
-  page: Page,
+  session: Session,
   candidate: Candidate,
-): Promise<
-  Pick<Observation, "submitted" | "submitDisabled" | "nativeValidationBlocked">
-> {
+): Promise<Pick<Observation, "submitted" | "submitDisabled" | "nativeValidationBlocked">> {
   if (candidate.submitMode === "enter" || !candidate.submit) {
-    const lastField = candidate.fields[candidate.fields.length - 1];
-    await locateField(page, lastField).press("Enter");
+    await session.pressEnter(candidate.fields[candidate.fields.length - 1]);
     return {
       submitted: true,
       submitDisabled: false,
@@ -278,13 +155,7 @@ export async function submitCandidate(
     };
   }
 
-  const submit = page
-    .getByRole(candidate.submit.role as AriaRole, {
-      name: candidate.submit.label,
-      exact: true,
-    })
-    .first();
-  if (await submit.isDisabled()) {
+  if (await session.isDisabled(candidate.submit)) {
     return {
       submitted: false,
       submitDisabled: true,
@@ -292,23 +163,19 @@ export async function submitCandidate(
     };
   }
 
-  const nativeValidationBlocked = await submit.evaluate((el: any) => {
-    const form = el.form;
-    return form ? !form.noValidate && !form.checkValidity() : false;
-  });
-  await submit.click();
+  const nativeValidationBlocked = await session.nativeValidationBlocks(candidate.submit);
+  await session.click(candidate.submit);
   return { submitted: true, submitDisabled: false, nativeValidationBlocked };
 }
 
 /**
- * Fills every field of the candidate according to its strategy:
- * emptySubmit clears everything, validSubmit fills plausible values, and
- * invalidFormat fills plausible values except for format fields (email,
- * URL), which get a malformed one. Fields that are disabled or read-only
- * are skipped, since a user couldn't change them either.
+ * Fills every field according to the strategy: emptySubmit clears
+ * everything, validSubmit fills plausible values, invalidFormat fills a
+ * malformed value into format fields (email, URL). Fields a user couldn't
+ * edit are skipped.
  */
 export async function fillForm(
-  page: Page,
+  session: Session,
   candidate: Candidate,
   config: ScanConfig,
   runId: string = newRunId(),
@@ -316,26 +183,11 @@ export async function fillForm(
   const fillWithValues = candidate.strategy !== "emptySubmit";
 
   for (const field of candidate.fields) {
-    const locator = locateField(page, field);
-    if (!(await locator.isEditable().catch(() => false))) continue;
-
-    if (field.role === "checkbox") {
-      if (fillWithValues) await locator.check();
-      else await locator.uncheck();
-      continue;
-    }
-
-    if (field.tag === "select") {
-      await locator
-        .selectOption({ index: fillWithValues ? 1 : 0 })
-        .catch(() => {});
-      continue;
-    }
-
-    await locator.fill(valueFor(field, candidate, config, runId));
+    if (field.role === "checkbox") await session.setChecked(field, fillWithValues);
+    else if (field.tag === "select") await session.selectOption(field, fillWithValues ? 1 : 0);
+    else await session.fill(field, valueFor(field, candidate, config, runId));
   }
 
-  // The run id is embedded in every generated text value, so whatever this
-  // submission creates can be found again by searching for it.
+  // The run id is embedded in every generated value, so whatever this submission creates can be found again.
   return runId;
 }

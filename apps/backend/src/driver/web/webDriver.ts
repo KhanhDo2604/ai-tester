@@ -1,11 +1,4 @@
-import {
-  Browser,
-  BrowserContext,
-  chromium,
-  Locator,
-  Page,
-  Request,
-} from "playwright";
+import { Browser, BrowserContext, chromium, Locator, Page, Request } from "playwright";
 import {
   Driver,
   ElementTarget,
@@ -16,12 +9,8 @@ import {
   SessionStorage,
   StatePath,
 } from "../types";
-import { buildUISemanticGraph } from "../../graph/buildGraph";
-import {
-  NetworkTracker,
-  settleStats,
-  trackNetwork,
-} from "../../execution/network";
+import { buildUISemanticGraph } from "./buildGraph";
+import { NetworkTracker, settleStats, trackNetwork } from "./network";
 
 type AriaRole = Parameters<Page["getByRole"]>[0];
 type StorageState = Awaited<ReturnType<BrowserContext["storageState"]>>;
@@ -63,11 +52,7 @@ class WebSession implements Session {
     });
   }
 
-  static async open(
-    browser: Browser,
-    baseUrl: string,
-    storage?: SessionStorage,
-  ): Promise<WebSession> {
+  static async open(browser: Browser, baseUrl: string, storage?: SessionStorage): Promise<WebSession> {
     const context = await browser.newContext({
       baseURL: baseUrl,
       storageState: storage?.data as StorageState | undefined,
@@ -93,6 +78,15 @@ class WebSession implements Session {
     }
   }
 
+  async revisit(path: StatePath, leaveVia?: ElementTarget): Promise<void> {
+    if (path.steps.length === 0) return this.open(path.entry);
+    const clicks = leaveVia ? [leaveVia, ...path.steps] : path.steps;
+    for (const step of clicks) {
+      await this.settle();
+      await this.click(step);
+    }
+  }
+
   async reload(): Promise<void> {
     await this.page.reload({ waitUntil: "domcontentloaded" });
   }
@@ -110,25 +104,18 @@ class WebSession implements Session {
   }
 
   private locate(target: ElementTarget): Locator {
-    const name = target.anyNumbers
-      ? numberTolerant(target.label)
-      : target.label;
+    const name = target.anyNumbers ? numberTolerant(target.label) : target.label;
     return this.page.getByRole(target.role as AriaRole, { name, exact: true });
   }
 
-  async click(
-    target: ElementTarget,
-    options?: { last?: boolean },
-  ): Promise<void> {
+  async click(target: ElementTarget, options?: { last?: boolean }): Promise<void> {
     const all = this.locate(target);
     await (options?.last ? all.last() : all.first()).click();
   }
 
   private async editable(field: FieldTarget): Promise<Locator | undefined> {
     const locator = this.locate(field).first();
-    return (await locator.isEditable().catch(() => false))
-      ? locator
-      : undefined;
+    return (await locator.isEditable().catch(() => false)) ? locator : undefined;
   }
 
   async fill(field: FieldTarget, value: string): Promise<boolean> {
@@ -195,9 +182,7 @@ class WebSession implements Session {
 }
 
 function numberTolerant(label: string): RegExp {
-  const escaped = label
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\d+/g, "\\d+");
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\d+/g, "\\d+");
   return new RegExp(`^${escaped}$`);
 }
 
@@ -208,8 +193,7 @@ function recordDataRequests(page: Page): RequestRecorder {
   const startedAt = new Map<Request, number>();
 
   page.on("request", (request) => {
-    if (recording && DATA_REQUEST_TYPES.has(request.resourceType()))
-      startedAt.set(request, Date.now());
+    if (recording && DATA_REQUEST_TYPES.has(request.resourceType())) startedAt.set(request, Date.now());
   });
   const elapsed = (request: Request): number | undefined => {
     const start = startedAt.get(request);
